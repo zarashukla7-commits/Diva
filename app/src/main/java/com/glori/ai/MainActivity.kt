@@ -1,248 +1,394 @@
-package com.glori.ai
+package com.glori.ai.service
 
-import android.Manifest
-import android.app.Activity
+import android.app.*
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.graphics.Color
-import android.graphics.drawable.GradientDrawable
+import android.content.pm.ServiceInfo
+import android.graphics.*
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.provider.Settings
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
 import android.view.Gravity
-import android.widget.Button
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
 import android.widget.Toast
-import com.glori.ai.service.GloriOverlayService
+import com.glori.ai.MainActivity
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Locale
+import kotlin.concurrent.thread
+import kotlin.math.abs
+import kotlin.math.sin
 
-class MainActivity : Activity() {
+class GloriOverlayService : Service(), TextToSpeech.OnInitListener {
 
-    private lateinit var statusView: TextView
-    private var currentMood = "HAPPY"
+    private lateinit var windowManager: WindowManager
+    private lateinit var orbView: GloriOrbView
+    private var tts: TextToSpeech? = null
+    private var speechRecognizer: SpeechRecognizer? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-
-        val prefs = getSharedPreferences("glori_prefs", Context.MODE_PRIVATE)
-        currentMood = prefs.getString("glori_mood", "HAPPY") ?: "HAPPY"
-
-        val scroll = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#040711"))
-            isFillViewport = true
-        }
-
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(48, 64, 48, 64)
-        }
-
-        // Header
-        val title = TextView(this).apply {
-            text = "GLORI AI // COMMAND CENTER"
-            textSize = 20f
-            setTextColor(Color.parseColor("#00F5FF"))
-            gravity = Gravity.CENTER
-            letterSpacing = 0.12f
-        }
-
-        statusView = TextView(this).apply {
-            text = "SYSTEM ONLINE • MOOD: $currentMood"
-            textSize = 12f
-            setTextColor(Color.parseColor("#90E0EF"))
-            gravity = Gravity.CENTER
-            setPadding(0, 12, 0, 32)
-        }
-
-        // Card 1: API Key
-        val apiCard = makeCard().apply {
-            addView(sectionLabel("GEMINI BRAIN API KEY"))
-            val apiInput = EditText(this@MainActivity).apply {
-                hint = "Paste Gemini API Key here"
-                setHintTextColor(Color.parseColor("#64748B"))
-                setTextColor(Color.WHITE)
-                setText(prefs.getString("gemini_key", ""))
-                setBackgroundColor(Color.parseColor("#0F172A"))
-                setPadding(28, 24, 28, 24)
-            }
-            val saveBtn = makeButton("SAVE API KEY", "#0EA5E9", "#000000") {
-                prefs.edit().putString("gemini_key", apiInput.text.toString().trim()).apply()
-                Toast.makeText(this@MainActivity, "API Key Saved!", Toast.LENGTH_SHORT).show()
-                updateStatus("KEY SAVED • READY")
-            }
-            addView(apiInput, matchWrap(0, 16, 0, 16))
-            addView(saveBtn, matchWrap(0, 0, 0, 0))
-        }
-
-        // Card 2: Mood / Emotion Switcher
-        val moodCard = makeCard().apply {
-            addView(sectionLabel("EMOTION / MOOD MODE"))
-            val moodRow = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER
-            }
-            val happyBtn = makeMoodButton("😄 Happy", "#22C55E") { setMood("HAPPY", prefs) }
-            val angryBtn = makeMoodButton("😡 Angry", "#EF4444") { setMood("ANGRY", prefs) }
-            val sadBtn = makeMoodButton("😢 Sad", "#3B82F6") { setMood("SAD", prefs) }
-
-            val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                setMargins(6, 12, 6, 0)
-            }
-            moodRow.addView(happyBtn, lp)
-            moodRow.addView(angryBtn, lp)
-            moodRow.addView(sadBtn, lp)
-            addView(moodRow)
-        }
-
-        // Card 3: Quick Actions (Map / YouTube / WhatsApp)
-        val quickCard = makeCard().apply {
-            addView(sectionLabel("QUICK LAUNCH"))
-            val quickRow = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER
-            }
-            val mapBtn = makeMoodButton("🗺 Map", "#06B6D4") { openMaps() }
-            val ytBtn = makeMoodButton("▶ YT", "#F43F5E") { openApp("com.google.android.youtube", "YouTube") }
-            val waBtn = makeMoodButton("💬 WA", "#10B981") { openApp("com.whatsapp", "WhatsApp") }
-
-            val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                setMargins(6, 12, 6, 0)
-            }
-            quickRow.addView(mapBtn, lp)
-            quickRow.addView(ytBtn, lp)
-            quickRow.addView(waBtn, lp)
-            addView(quickRow)
-        }
-
-        // Main Action Buttons
-        val startBtn = makeButton("ACTIVATE VOICE ORB", "#00F5FF", "#040711") {
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 101)
-                updateStatus("ALLOW MIC PERMISSION & TAP AGAIN")
-                return@makeButton
-            }
-            if (!Settings.canDrawOverlays(this)) {
-                startActivity(
-                    Intent(
-                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:$packageName")
-                    )
-                )
-                updateStatus("TURN ON 'APPEAR ON TOP' & TAP AGAIN")
-                return@makeButton
-            }
-            val serviceIntent = Intent(this, GloriOverlayService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(serviceIntent)
-            } else {
-                startService(serviceIntent)
-            }
-            updateStatus("ORB ACTIVE • MOOD: $currentMood")
-        }
-
-        val stopBtn = makeButton("STOP / SLEEP ORB", "#1E293B", "#FF6B6B") {
-            stopService(Intent(this, GloriOverlayService::class.java))
-            updateStatus("ORB STOPPED")
-        }
-
-        root.addView(title)
-        root.addView(statusView)
-        root.addView(apiCard, matchWrap(0, 0, 0, 24))
-        root.addView(moodCard, matchWrap(0, 0, 0, 24))
-        root.addView(quickCard, matchWrap(0, 0, 0, 32))
-        root.addView(startBtn, matchWrap(0, 0, 0, 16))
-        root.addView(stopBtn, matchWrap(0, 0, 0, 0))
-
-        scroll.addView(root)
-        setContentView(scroll)
+    override fun onCreate() {
+        super.onCreate()
+        startForegroundNotification()
+        tts = TextToSpeech(this, this)
+        setupFloatingOrb()
     }
 
-    private fun setMood(mood: String, prefs: android.content.SharedPreferences) {
-        currentMood = mood
-        prefs.edit().putString("glori_mood", mood).apply()
-        updateStatus("MOOD CHANGED TO $mood")
-        Toast.makeText(this, "GLORI is now $mood!", Toast.LENGTH_SHORT).show()
+    private fun getCurrentMood(): String {
+        return getSharedPreferences("glori_prefs", Context.MODE_PRIVATE)
+            .getString("glori_mood", "HAPPY") ?: "HAPPY"
     }
 
-    private fun openMaps() {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0")).apply {
-            setPackage("com.google.android.apps.maps")
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        try {
-            startActivity(intent)
-        } catch (e: Exception) {
-            Toast.makeText(this, "Google Maps nahi mila", Toast.LENGTH_SHORT).show()
+    override fun onInit(status: Int) {
+        if (status == TextToSpeech.SUCCESS) {
+            tts?.language = Locale("hi", "IN")
+            val greeting = when (getCurrentMood()) {
+                "ANGRY" -> "Kya hai ab? Bolo jaldi, mood kharab hai."
+                "SAD" -> "Hello... kya haal hai? Kuch acha nahi lag raha aaj."
+                else -> "Haan bhai! Glori ready hai. Tap karke bolo!"
+            }
+            speak(greeting)
         }
     }
 
-    private fun openApp(pkg: String, name: String) {
-        val intent = packageManager.getLaunchIntentForPackage(pkg)
-        if (intent != null) {
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            startActivity(intent)
+    private fun speak(text: String) {
+        mainHandler.post {
+            when (getCurrentMood()) {
+                "ANGRY" -> {
+                    tts?.setPitch(0.85f)
+                    tts?.setSpeechRate(1.15f)
+                }
+                "SAD" -> {
+                    tts?.setPitch(0.78f)
+                    tts?.setSpeechRate(0.82f)
+                }
+                else -> {
+                    tts?.setPitch(1.05f)
+                    tts?.setSpeechRate(1.0f)
+                }
+            }
+            Toast.makeText(applicationContext, "GLORI: $text", Toast.LENGTH_SHORT).show()
+            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "glori_tts")
+        }
+    }
+
+    private fun startListening() {
+        mainHandler.post {
+            try {
+                speechRecognizer?.destroy()
+                speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
+                speechRecognizer?.setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {
+                        orbView.isListening = true
+                        Toast.makeText(applicationContext, "Sun rahi hoon...", Toast.LENGTH_SHORT).show()
+                    }
+                    override fun onBeginningOfSpeech() {}
+                    override fun onRmsChanged(rmsdB: Float) {}
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+                    override fun onEndOfSpeech() { orbView.isListening = false }
+                    override fun onError(error: Int) {
+                        orbView.isListening = false
+                        val errMsg = when (getCurrentMood()) {
+                            "ANGRY" -> "Theek se bolo na, samajh nahi aaya!"
+                            "SAD" -> "Sorry... mujhe sunai nahi diya."
+                            else -> "Awaaz clear nahi aayi, firse bolo bhai."
+                        }
+                        speak(errMsg)
+                    }
+                    override fun onResults(results: Bundle?) {
+                        orbView.isListening = false
+                        val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        val command = matches?.firstOrNull() ?: return
+                        handleCommand(command)
+                    }
+                    override fun onPartialResults(partialResults: Bundle?) {}
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+                })
+
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+                }
+                speechRecognizer?.startListening(intent)
+            } catch (e: Exception) {
+                speak("Mic error aa gaya.")
+            }
+        }
+    }
+
+    private fun handleCommand(raw: String) {
+        val cmd = raw.lowercase(Locale.getDefault())
+
+        when {
+            cmd.contains("map") || cmd.contains("rasta") || cmd.contains("navigate") -> {
+                val query = cmd.replace("map", "").replace("open", "").replace("rasta", "").trim()
+                val uri = if (query.isNotEmpty()) Uri.parse("geo:0,0?q=$query") else Uri.parse("geo:0,0")
+                val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                    setPackage("com.google.android.apps.maps")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(intent)
+                speak("Google Maps khol rahi hoon.")
+            }
+            cmd.contains("youtube") -> {
+                val intent = packageManager.getLaunchIntentForPackage("com.google.android.youtube")
+                if (intent != null) {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(intent)
+                    speak("YouTube khol diya.")
+                } else {
+                    speak("YouTube nahi mila.")
+                }
+            }
+            cmd.contains("whatsapp") -> {
+                val intent = packageManager.getLaunchIntentForPackage("com.whatsapp")
+                if (intent != null) {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(intent)
+                    speak("WhatsApp khol diya.")
+                } else {
+                    speak("WhatsApp nahi mila.")
+                }
+            }
+            else -> askGemini(raw)
+        }
+    }
+
+    private fun askGemini(prompt: String) {
+        val key = getSharedPreferences("glori_prefs", Context.MODE_PRIVATE)
+            .getString("gemini_key", "") ?: ""
+
+        if (key.isEmpty()) {
+            speak("Tumne kaha: $prompt. Gemini ke liye API key save karo.")
+            return
+        }
+
+        val moodInstruction = when (getCurrentMood()) {
+            "ANGRY" -> "You are very angry, sassy, and irritated. Reply in short Hinglish (max 2 lines) with attitude and light anger."
+            "SAD" -> "You are feeling very sad and emotional. Reply in short Hinglish (max 2 lines) with a soft, sad tone."
+            else -> "You are very happy, energetic, and playful. Reply in short friendly Hinglish (max 2 lines)."
+        }
+
+        thread {
+            try {
+                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=$key")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    setRequestProperty("Content-Type", "application/json")
+                    doOutput = true
+                }
+
+                val body = JSONObject().apply {
+                    put("contents", JSONArray().put(
+                        JSONObject().put("parts", JSONArray().put(
+                            JSONObject().put("text", "$moodInstruction User said:$prompt")
+                        ))
+                    ))
+                }
+
+                OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
+                val response = conn.inputStream.bufferedReader().use { it.readText() }
+                val reply = JSONObject(response)
+                    .getJSONArray("candidates")
+                    .getJSONObject(0)
+                    .getJSONObject("content")
+                    .getJSONArray("parts")
+                    .getJSONObject(0)
+                    .getString("text")
+
+                speak(reply.trim())
+            } catch (e: Exception) {
+                speak("Internet ya API key mein dikkat hai.")
+            }
+        }
+    }
+
+    private fun setupFloatingOrb() {
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        val orbSize = 360
+
+        val layoutParams = WindowManager.LayoutParams(
+            orbSize,
+            orbSize,
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            else
+                WindowManager.LayoutParams.TYPE_PHONE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 220
+            y = 300
+        }
+
+        orbView = GloriOrbView(
+            context = this,
+            moodProvider = { getCurrentMood() },
+            onTap = { startListening() },
+            onLongPress = {
+                val openApp = Intent(applicationContext, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(openApp)
+            }
+        )
+
+        var initialX = 0
+        var initialY = 0
+        var initialTouchX = 0f
+        var initialTouchY = 0f
+        var downTime = 0L
+
+        orbView.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    initialX = layoutParams.x
+                    initialY = layoutParams.y
+                    initialTouchX = event.rawX
+                    initialTouchY = event.rawY
+                    downTime = System.currentTimeMillis()
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    layoutParams.x = initialX + (event.rawX - initialTouchX).toInt()
+                    layoutParams.y = initialY + (event.rawY - initialTouchY).toInt()
+                    windowManager.updateViewLayout(orbView, layoutParams)
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    val elapsed = System.currentTimeMillis() - downTime
+                    val moved = abs(event.rawX - initialTouchX) > 15 ||
+                            abs(event.rawY - initialTouchY) > 15
+                    if (!moved) {
+                        if (elapsed > 600) orbView.onLongPress() else orbView.onTap()
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        windowManager.addView(orbView, layoutParams)
+    }
+
+    private fun startForegroundNotification() {
+        val channelId = "glori_overlay_channel"
+        val channel = NotificationChannel(
+            channelId,
+            "GLORI Active Core",
+            NotificationManager.IMPORTANCE_LOW
+        )
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+
+        val notification = Notification.Builder(this, channelId)
+            .setContentTitle("GLORI AI Active")
+            .setContentText("Tap floating orb to speak")
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .build()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                1001,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
         } else {
-            Toast.makeText(this, "$name nahi mila", Toast.LENGTH_SHORT).show()
+            startForeground(1001, notification)
         }
     }
 
-    private fun updateStatus(msg: String) {
-        statusView.text = msg
+    override fun onDestroy() {
+        super.onDestroy()
+        tts?.shutdown()
+        speechRecognizer?.destroy()
+        if (::orbView.isInitialized) windowManager.removeView(orbView)
     }
 
-    private fun sectionLabel(text: String) = TextView(this).apply {
-        this.text = text
-        textSize = 11f
-        setTextColor(Color.parseColor("#38BDF8"))
-        letterSpacing = 0.1f
-    }
-
-    private fun makeCard() = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        setPadding(32, 28, 32, 28)
-        background = GradientDrawable().apply {
-            setColor(Color.parseColor("#0B1120"))
-            cornerRadius = 28f
-            setStroke(2, Color.parseColor("#1E3A5F"))
-        }
-    }
-
-    private fun makeButton(label: String, bgHex: String, textHex: String, onClick: () -> Unit) =
-        Button(this).apply {
-            text = label
-            setTextColor(Color.parseColor(textHex))
-            isAllCaps = false
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor(bgHex))
-                cornerRadius = 24f
-            }
-            setPadding(24, 28, 24, 28)
-            setOnClickListener { onClick() }
-        }
-
-    private fun makeMoodButton(label: String, borderHex: String, onClick: () -> Unit) =
-        Button(this).apply {
-            text = label
-            textSize = 12f
-            setTextColor(Color.WHITE)
-            isAllCaps = false
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#0F172A"))
-                cornerRadius = 20f
-                setStroke(3, Color.parseColor(borderHex))
-            }
-            setPadding(8, 20, 8, 20)
-            setOnClickListener { onClick() }
-        }
-
-    private fun matchWrap(l: Int, t: Int, r: Int, b: Int) =
-        LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { setMargins(l, t, r, b) }
+    override fun onBind(intent: Intent?): IBinder? = null
 }
+
+class GloriOrbView(
+    context: Context,
+    private val moodProvider: () -> String,
+    val onTap: () -> Unit,
+    val onLongPress: () -> Unit
+) : View(context) {
+
+    var isListening = false
+    private var rotFast = 0f
+    private var rotSlow = 360f
+    private var pulsePhase = 0f
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rect = RectF()
+
+    init {
+        setBackgroundColor(Color.TRANSPARENT)
+        setLayerType(LAYER_TYPE_SOFTWARE, null)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val cx = width / 2f
+        val cy = height / 2f
+        val mood = moodProvider()
+
+        val pulseSpeed = when {
+            isListening -> 0.16f
+            mood == "ANGRY" -> 0.14f
+            mood == "SAD" -> 0.04f
+            else -> 0.08f
+        }
+        val spinSpeed = when {
+            isListening -> 6f
+            mood == "ANGRY" -> 5.5f
+            mood == "SAD" -> 1.0f
+            else -> 2.5f
+        }
+
+        val pulse = 0.92f + 0.08f * sin(pulsePhase.toDouble()).toFloat()
+        val baseRadius = (minOf(width, height) / 2f) * 0.68f * pulse
+
+        val mainColor = when {
+            isListening -> Color.rgb(255, 64, 129) // Pink
+            mood == "ANGRY" -> Color.rgb(255, 59, 48) // Red
+            mood == "SAD" -> Color.rgb(59, 130, 246) // Deep Blue
+            else -> Color.rgb(0, 245, 255) // Happy Cyan
+        }
+
+        val accentColor = when {
+            mood == "ANGRY" -> Color.rgb(255, 149, 0) // Orange
+            mood == "SAD" -> Color.rgb(99, 102, 241) // Indigo
+            else -> Color.rgb(34, 197, 94) // Green
+        }
+
+        paint.style = Paint.Style.FILL
+        paint.shader = RadialGradient(
+            cx, cy, minOf(width, height) / 2f,
+            intArrayOf(
+                Color.argb(145, Color.red(mainColor), Color.green(mainColor), Color.blue(mainColor)),
+                Color.argb(70, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor)),
+                Color.TRANSPARENT
+            ),
+            null,
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawCircle(cx, cy, minOf(width, height) / 2f, paint)
+        paint.shader = null
+
+        paint.style = Paint.Style.STROKE
+        paint.strokeCap = Paint.Cap.
