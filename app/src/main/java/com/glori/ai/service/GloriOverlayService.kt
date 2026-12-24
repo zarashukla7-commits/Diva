@@ -5,32 +5,185 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.*
+import android.net.Uri
 import android.os.Build
+import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Toast
 import com.glori.ai.MainActivity
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Locale
+import kotlin.concurrent.thread
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 
-class GloriOverlayService : Service() {
+class GloriOverlayService : Service(), TextToSpeech.OnInitListener {
 
     private lateinit var windowManager: WindowManager
     private lateinit var orbView: GloriOrbView
+    private var tts: TextToSpeech? = null
+    private var speechRecognizer: SpeechRecognizer? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate() {
         super.onCreate()
         startForegroundNotification()
+        tts = TextToSpeech(this, this)
         setupFloatingOrb()
+    }
+
+    override fun onInit(status: Int) {
+        if (status == TextToSpeech.SUCCESS) {
+            tts?.language = Locale("hi", "IN")
+            speak("Glori ready hai bhai. Tap karke bolo.")
+        }
+    }
+
+    private fun speak(text: String) {
+        mainHandler.post {
+            Toast.makeText(applicationContext, "GLORI: $text", Toast.LENGTH_SHORT).show()
+            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "glori_tts")
+        }
+    }
+
+    private fun startListening() {
+        mainHandler.post {
+            try {
+                speechRecognizer?.destroy()
+                speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
+                speechRecognizer?.setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {
+                        orbView.isListening = true
+                        Toast.makeText(applicationContext, "Sun rahi hoon...", Toast.LENGTH_SHORT).show()
+                    }
+                    override fun onBeginningOfSpeech() {}
+                    override fun onRmsChanged(rmsdB: Float) {}
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+                    override fun onEndOfSpeech() { orbView.isListening = false }
+                    override fun onError(error: Int) {
+                        orbView.isListening = false
+                        speak("Awaaz clear nahi aayi, firse try karo.")
+                    }
+                    override fun onResults(results: Bundle?) {
+                        orbView.isListening = false
+                        val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        val command = matches?.firstOrNull() ?: return
+                        handleCommand(command)
+                    }
+                    override fun onPartialResults(partialResults: Bundle?) {}
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+                })
+
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+                }
+                speechRecognizer?.startListening(intent)
+            } catch (e: Exception) {
+                speak("Mic error aa gaya.")
+            }
+        }
+    }
+
+    private fun handleCommand(raw: String) {
+        val cmd = raw.lowercase(Locale.getDefault())
+
+        when {
+            cmd.contains("map") || cmd.contains("rasta") || cmd.contains("navigate") -> {
+                val query = cmd.replace("map", "").replace("open", "").replace("rasta", "").trim()
+                val uri = if (query.isNotEmpty()) Uri.parse("geo:0,0?q=$query") else Uri.parse("geo:0,0")
+                val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                    setPackage("com.google.android.apps.maps")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(intent)
+                speak("Google Maps khol rahi hoon.")
+            }
+            cmd.contains("youtube") -> {
+                val intent = packageManager.getLaunchIntentForPackage("com.google.android.youtube")
+                if (intent != null) {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(intent)
+                    speak("YouTube khol diya.")
+                } else {
+                    speak("YouTube nahi mila.")
+                }
+            }
+            cmd.contains("whatsapp") -> {
+                val intent = packageManager.getLaunchIntentForPackage("com.whatsapp")
+                if (intent != null) {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(intent)
+                    speak("WhatsApp khol diya.")
+                } else {
+                    speak("WhatsApp nahi mila.")
+                }
+            }
+            else -> askGemini(raw)
+        }
+    }
+
+    private fun askGemini(prompt: String) {
+        val key = getSharedPreferences("glori_prefs", Context.MODE_PRIVATE)
+            .getString("gemini_key", "") ?: ""
+
+        if (key.isEmpty()) {
+            speak("Tumne kaha: $prompt. Gemini se baat karne ke liye app mein API key daal do.")
+            return
+        }
+
+        thread {
+            try {
+                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=$key")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    setRequestProperty("Content-Type", "application/json")
+                    doOutput = true
+                }
+
+                val body = JSONObject().apply {
+                    put("contents", JSONArray().put(
+                        JSONObject().put("parts", JSONArray().put(
+                            JSONObject().put("text", "Reply in short friendly Hinglish (max 2 lines): $prompt")
+                        ))
+                    ))
+                }
+
+                OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
+                val response = conn.inputStream.bufferedReader().use { it.readText() }
+                val reply = JSONObject(response)
+                    .getJSONArray("candidates")
+                    .getJSONObject(0)
+                    .getJSONObject("content")
+                    .getJSONArray("parts")
+                    .getJSONObject(0)
+                    .getString("text")
+
+                speak(reply.trim())
+            } catch (e: Exception) {
+                speak("Internet ya API key mein dikkat hai.")
+            }
+        }
     }
 
     private fun setupFloatingOrb() {
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        val orbSize = 420
+        val orbSize = 360
 
         val layoutParams = WindowManager.LayoutParams(
             orbSize,
@@ -45,15 +198,13 @@ class GloriOverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 200
-            y = 250
+            x = 220
+            y = 300
         }
 
         orbView = GloriOrbView(
             context = this,
-            onTap = {
-                Toast.makeText(applicationContext, "GLORI Listening...", Toast.LENGTH_SHORT).show()
-            },
+            onTap = { startListening() },
             onLongPress = {
                 val openApp = Intent(applicationContext, MainActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -111,7 +262,7 @@ class GloriOverlayService : Service() {
 
         val notification = Notification.Builder(this, channelId)
             .setContentTitle("GLORI AI Active")
-            .setContentText("Holographic core floating over screen")
+            .setContentText("Tap floating orb to speak")
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .build()
 
@@ -128,6 +279,8 @@ class GloriOverlayService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        tts?.shutdown()
+        speechRecognizer?.destroy()
         if (::orbView.isInitialized) windowManager.removeView(orbView)
     }
 
@@ -140,6 +293,7 @@ class GloriOrbView(
     val onLongPress: () -> Unit
 ) : View(context) {
 
+    var isListening = false
     private var rotFast = 0f
     private var rotSlow = 360f
     private var pulsePhase = 0f
@@ -158,13 +312,14 @@ class GloriOrbView(
         val pulse = 0.92f + 0.08f * sin(pulsePhase.toDouble()).toFloat()
         val baseRadius = (minOf(width, height) / 2f) * 0.68f * pulse
 
+        val mainColor = if (isListening) Color.rgb(255, 64, 129) else Color.rgb(0, 245, 255)
+
         paint.style = Paint.Style.FILL
         paint.shader = RadialGradient(
             cx, cy, minOf(width, height) / 2f,
             intArrayOf(
-                Color.argb(140, 0, 245, 255),
+                Color.argb(140, Color.red(mainColor), Color.green(mainColor), Color.blue(mainColor)),
                 Color.argb(75, 94, 96, 206),
-                Color.argb(25, 123, 44, 191),
                 Color.TRANSPARENT
             ),
             null,
@@ -181,48 +336,25 @@ class GloriOrbView(
 
         canvas.save()
         canvas.rotate(rotSlow, cx, cy)
-        paint.color = Color.argb(210, 0, 245, 255)
+        paint.color = mainColor
         canvas.drawArc(rect, 0f, 110f, false, paint)
         paint.color = Color.argb(180, 157, 78, 221)
         canvas.drawArc(rect, 160f, 130f, false, paint)
         canvas.restore()
 
-        paint.strokeWidth = 11f
-        val rInner = baseRadius * 0.84f
-        rect.set(cx - rInner, cy - rInner, cx + rInner, cy + rInner)
-
-        canvas.save()
-        canvas.rotate(rotFast, cx, cy)
-        paint.color = Color.rgb(56, 189, 248)
-        canvas.drawArc(rect, 30f, 210f, false, paint)
-        canvas.restore()
-
         paint.style = Paint.Style.FILL
         paint.shader = RadialGradient(
             cx, cy, baseRadius * 0.65f,
-            intArrayOf(
-                Color.WHITE,
-                Color.rgb(0, 245, 255),
-                Color.rgb(59, 130, 246),
-                Color.TRANSPARENT
-            ),
+            intArrayOf(Color.WHITE, mainColor, Color.rgb(59, 130, 246), Color.TRANSPARENT),
             null,
             Shader.TileMode.CLAMP
         )
         canvas.drawCircle(cx, cy, baseRadius * 0.65f, paint)
         paint.shader = null
 
-        for (i in 0 until 8) {
-            val angle = Math.toRadians((rotFast + i * 45).toDouble())
-            val px = cx + cos(angle).toFloat() * baseRadius * 0.98f
-            val py = cy + sin(angle).toFloat() * baseRadius * 0.98f
-            paint.color = if (i % 2 == 0) Color.rgb(0, 245, 255) else Color.rgb(224, 170, 255)
-            canvas.drawCircle(px, py, 7f, paint)
-        }
-
-        rotFast = (rotFast + 2.5f) % 360f
+        rotFast = (rotFast + (if (isListening) 6f else 2.5f)) % 360f
         rotSlow = (rotSlow - 1.2f + 360f) % 360f
-        pulsePhase += 0.08f
+        pulsePhase += if (isListening) 0.16f else 0.08f
         postInvalidateOnAnimation()
     }
 }
